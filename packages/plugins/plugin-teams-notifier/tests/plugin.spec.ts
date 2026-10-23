@@ -324,6 +324,18 @@ describe("events", () => {
       expect(actionUrls(posted[0])["Reply in Teams"]).toBe(teamsBotChatUrl(officerBotAppId, "Re VIT-58: "));
     });
 
+    it("sends one card when the create and update of the same task arrive together", async () => {
+      const harness = await setup(officerConfig);
+      harness.seed({ issues: [inboxIssue] });
+      const base = { companyId, entityId: inboxIssueId, entityType: "issue" };
+      await Promise.all([
+        harness.emit("issue.created", {}, base),
+        harness.emit("issue.updated", { status: "todo", _previous: { status: "todo" } }, base),
+      ]);
+
+      expect(posted).toHaveLength(1);
+    });
+
     it("ignores officer tasks started by people, such as its Teams conversations", async () => {
       const harness = await setup(officerConfig);
       harness.seed({

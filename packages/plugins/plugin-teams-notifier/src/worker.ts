@@ -26,6 +26,20 @@ const RESOLVER_LABELS: Record<string, string> = {
 const LAST_STATUS_KEY = "last-notified-status";
 const RELAYED_KEY = "relayed-to-board";
 
+// Handlers for one change can run at the same time (an issue's create and update arrive together),
+// and a state read followed by a state write leaves a gap where both see "not sent yet".
+// A claim is taken synchronously and released once the persisted state is written, so later
+// legitimate changes (blocked again after in progress) still send.
+const claimedNotifications = new Set<string>();
+
+function claimNotification(key: string): (() => void) | null {
+  if (claimedNotifications.has(key)) return null;
+  claimedNotifications.add(key);
+  return () => {
+    claimedNotifications.delete(key);
+  };
+}
+
 type Payload = Record<string, unknown>;
 
 function asRecord(value: unknown): Payload {
@@ -170,9 +184,12 @@ async function onIssueUpdated(c: Context, event: PluginEvent): Promise<void> {
 
   const issue = await c.ctx.issues.get(event.entityId, c.companyId);
   if (!issue || isOfficerTask(c, issue)) return;
+  const release = claimNotification(`status:${event.entityId}:${status}`);
+  if (!release) return;
   const scope = { scopeKind: "issue" as const, scopeId: event.entityId, stateKey: LAST_STATUS_KEY };
-  if ((await c.ctx.state.get(scope)) === status) return;
+  if ((await c.ctx.state.get(scope)) === status) return release();
   await c.ctx.state.set(scope, status);
+  release();
 
   const agent = await agentFor(c, asString(payload.agentId) ?? issue.assigneeAgentId);
   const reference = issue.identifier ?? issue.id;
@@ -193,9 +210,12 @@ async function onOfficerInbox(c: Context, event: PluginEvent): Promise<void> {
   if (!issue || !isOfficerTask(c, issue)) return;
   // Only agent-raised items: the officer's Teams conversations come from people.
   if (!issue.createdByAgentId || issue.createdByAgentId === c.officer.id) return;
+  const release = claimNotification(`relay:${issue.id}`);
+  if (!release) return;
   const scope = { scopeKind: "issue" as const, scopeId: issue.id, stateKey: RELAYED_KEY };
-  if (await c.ctx.state.get(scope)) return;
+  if (await c.ctx.state.get(scope)) return release();
   await c.ctx.state.set(scope, true);
+  release();
 
   const sender = await agentFor(c, issue.createdByAgentId);
   const reference = issue.identifier ?? issue.id;
