@@ -573,8 +573,12 @@ function isCanonicalTeamsConnectorPath(pathname: string): boolean {
   // A Bot Connector service URL is a base URL, not an arbitrary connector API
   // route. Microsoft-owned URLs use either no path or one bounded
   // region/service segment such as /amer, /amer-client-ss.msg, or /teams.
+  // Single-tenant bots get a regional URL with the tenant ID as a second
+  // segment, such as /au/<tenant-guid>. Accept only that exact shape.
   return (
-    pathname === "/" || /^\/[a-z0-9][a-z0-9._-]{0,127}\/?$/i.test(pathname)
+    pathname === "/" ||
+    /^\/[a-z0-9][a-z0-9._-]{0,127}\/?$/i.test(pathname) ||
+    /^\/[a-z0-9][a-z0-9._-]{0,127}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/?$/i.test(pathname)
   );
 }
 
@@ -985,7 +989,7 @@ function normalizedTeamsServiceUrl(value: unknown): string {
   return parsed.toString().replace(/\/+$/, "");
 }
 
-function trustedTeamsServiceUrl(
+export function trustedTeamsServiceUrl(
   value: unknown,
   configuredApiUrl: string | null,
 ): string {
@@ -1003,8 +1007,10 @@ function trustedTeamsServiceUrl(
     !/%[0-9a-f]{2}/i.test(rawValue) &&
     isCanonicalTeamsConnectorPath(rawParsed.pathname);
   if (officialHost || normalized === configuredApiUrl) return normalized;
+  // Host and path only: enough to tell which Microsoft service URL was refused.
+  const detail = `host=${parsed.hostname} path=${parsed.pathname} port=${parsed.port || "default"}`;
   throw new TeamsServiceUrlValidationError(
-    "Teams destination contains an untrusted service URL",
+    `Teams destination contains an untrusted service URL (${detail})`,
   );
 }
 
