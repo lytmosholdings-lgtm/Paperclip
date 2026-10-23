@@ -31,9 +31,15 @@ What you can say to the officer:
 | Reply to a "Message for you" card | Comments your reply on the sender's task, which wakes the sender |
 | "What's waiting for me?" | Lists pending approvals and decisions |
 
-Formal approvals (hiring, budget overrides, CEO strategy) are always decided by
-the board in Paperclip. The officer can only send you the link and record
-your intent as a comment.
+Formal approvals (hiring, budget overrides, CEO strategy) are decided by the
+board. From Teams, the officer first asks you to reply `yes <ref>`, then relays
+the decision. The server checks that your Teams message came from a linked board
+member and names the approval. Each decision is recorded under your name.
+
+To delegate an approval, name the CEO, CTO or CPO (James, Marcus or Jordan).
+A delegated leader can then approve or reject it in Paperclip, under its own
+name. Any other agent you name gets a request for a recommendation, and the
+final decision stays with you.
 
 ## Setup
 

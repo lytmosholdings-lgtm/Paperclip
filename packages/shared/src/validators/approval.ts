@@ -13,12 +13,15 @@ export type CreateApproval = z.infer<typeof createApprovalSchema>;
 
 export const resolveApprovalSchema = z.object({
   decisionNote: multilineTextSchema.optional().nullable(),
+  // Set by the Communications Officer when relaying a decision a board member wrote in Teams.
+  sourceCommentId: z.string().guid().optional(),
 });
 
 export type ResolveApproval = z.infer<typeof resolveApprovalSchema>;
 
 export const delegateApprovalSchema = z.object({
   agentId: z.string().guid(),
+  sourceCommentId: z.string().guid().optional(),
 });
 
 export type DelegateApproval = z.infer<typeof delegateApprovalSchema>;

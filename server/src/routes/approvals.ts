@@ -25,6 +25,7 @@ import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
+import { resolveTeamsBoardDecider } from "../services/approval-chat-decider.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
@@ -167,12 +168,27 @@ export function approvalRoutes(
     }
   }
 
-  // Only the board, or the agent an approval was delegated to, may decide it.
-  // The delegated agent must be a company leader: CEO, CTO or CPO.
-  async function resolveApprovalDecider(req: Request, approval: { companyId: string; delegatedToAgentId: string | null }) {
+  // A board member deciding in Teams: the Communications Officer relays it with the Teams comment
+  // ID, and the server checks that comment (see approval-chat-decider.ts).
+  async function resolveTeamsDecider(req: Request, approval: { id: string; companyId: string }) {
+    const sourceCommentId = typeof req.body?.sourceCommentId === "string" ? req.body.sourceCommentId : null;
+    if (!sourceCommentId || req.actor.type !== "agent" || !req.actor.agentId) return null;
+    const decided = await resolveTeamsBoardDecider(db, { approval, sourceCommentId, actorAgentId: req.actor.agentId });
+    return { decidedBy: decided.decidedBy, actorType: "user" as const, via: decided.via, sourceCommentId };
+  }
+
+  // Board decisions, plus Teams decisions relayed by the officer. Used by approve and reject.
+  async function resolveApprovalDecider(
+    req: Request,
+    approval: { id: string; companyId: string; delegatedToAgentId: string | null },
+  ) {
     if (req.actor.type === "board") {
-      return { decidedBy: req.actor.userId ?? "board", actorType: "user" as const };
+      return { decidedBy: req.actor.userId ?? "board", actorType: "user" as const, via: "paperclip" as const, sourceCommentId: null };
     }
+    const teams = await resolveTeamsDecider(req, approval);
+    if (teams) return teams;
+
+    // Otherwise a delegated leader decides as itself.
     const agentId = req.actor.type === "agent" ? req.actor.agentId : null;
     if (!agentId || !approval.delegatedToAgentId || agentId !== approval.delegatedToAgentId) {
       throw forbidden("Only the board or the agent this approval was delegated to can decide it");
@@ -184,7 +200,17 @@ export function approvalRoutes(
     if (!agent || agent.companyId !== approval.companyId || !(DELEGATE_ROLES as readonly string[]).includes(agent.role)) {
       throw forbidden("Only the CEO, CTO or CPO can decide a delegated approval");
     }
-    return { decidedBy: `agent:${agentId}`, actorType: "agent" as const };
+    return { decidedBy: `agent:${agentId}`, actorType: "agent" as const, via: "paperclip" as const, sourceCommentId: null };
+  }
+
+  // Delegation is a board decision: the board in Paperclip, or the board in Teams via the officer.
+  async function resolveBoardDecider(req: Request, approval: { id: string; companyId: string }) {
+    if (req.actor.type === "board") {
+      return { decidedBy: req.actor.userId ?? "board", via: "paperclip" as const, sourceCommentId: null };
+    }
+    const teams = await resolveTeamsDecider(req, approval);
+    if (!teams) throw forbidden("Only the board can delegate an approval");
+    return teams;
   }
 
   async function requireApprovalAccess(req: Request, id: string) {
@@ -319,13 +345,13 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/delegate", validate(delegateApprovalSchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
     const existing = await requireApprovalAccess(req, id);
     if (!existing) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
+    const decider = await resolveBoardDecider(req, existing);
     if (existing.status !== "pending") {
       res.status(409).json({ error: "Only pending approvals can be delegated" });
       return;
@@ -353,11 +379,11 @@ export function approvalRoutes(
     await logActivity(db, {
       companyId: existing.companyId,
       actorType: "user",
-      actorId: req.actor.userId ?? "board",
+      actorId: decider.decidedBy,
       action: "approval.delegated",
       entityType: "approval",
       entityId: id,
-      details: { delegatedToAgentId: agent.id },
+      details: { delegatedToAgentId: agent.id, via: decider.via, sourceCommentId: decider.sourceCommentId },
     });
 
     res.json(approval);
@@ -370,7 +396,7 @@ export function approvalRoutes(
       res.status(404).json({ error: "Approval not found" });
       return;
     }
-    const { decidedBy: decidedByUserId, actorType: decidedByType } = await resolveApprovalDecider(req, existing);
+    const { decidedBy: decidedByUserId, actorType: decidedByType, via: decidedVia, sourceCommentId } = await resolveApprovalDecider(req, existing);
     const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
@@ -393,6 +419,8 @@ export function approvalRoutes(
           type: approval.type,
           requestedByAgentId: approval.requestedByAgentId,
           linkedIssueIds,
+          via: decidedVia,
+          sourceCommentId,
         },
       });
 
@@ -486,7 +514,7 @@ export function approvalRoutes(
       res.status(404).json({ error: "Approval not found" });
       return;
     }
-    const { decidedBy: decidedByUserId, actorType: decidedByType } = await resolveApprovalDecider(req, existing);
+    const { decidedBy: decidedByUserId, actorType: decidedByType, via: decidedVia, sourceCommentId } = await resolveApprovalDecider(req, existing);
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
@@ -499,7 +527,7 @@ export function approvalRoutes(
         action: "approval.rejected",
         entityType: "approval",
         entityId: approval.id,
-        details: { type: approval.type },
+        details: { type: approval.type, via: decidedVia, sourceCommentId },
       });
       await queueAdditionalApprovalReviewPathWakes({
         approvalId: approval.id,

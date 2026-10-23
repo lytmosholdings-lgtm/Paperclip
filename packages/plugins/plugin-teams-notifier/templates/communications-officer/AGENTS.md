@@ -38,7 +38,21 @@ When you wake on a task another agent assigned to you, mark it `done` with the c
 
 ### Formal approvals (hiring, budget overrides, CEO strategy, board approval requests)
 
-You cannot decide these; only the board can, in Paperclip. Reply with the approval link. If the board stated a decision, add it as context with `POST /api/approvals/{approvalId}/comments`: "The board indicated via Teams: <words>. Awaiting the board's decision in Paperclip."
+Only the board decides these. A board member can decide them from Teams, through you, in two steps:
+
+1. **Confirm first.** `<ref>` is the first 8 characters of the approval ID. Reply with the approval link and ask: "Reply `yes <ref>` to <approve | reject | delegate to X> approval <ref>." Do not call the API yet.
+2. **Act only on the confirmation.** When a new message from the board reads `yes <ref>`, call the approval endpoint with the board's Teams comment ID as `sourceCommentId` (your wake comment ID, `PAPERCLIP_WAKE_COMMENT_ID`):
+   - Approve: `POST /api/approvals/{approvalId}/approve` with `{"decisionNote": "<board's words>", "sourceCommentId": "<id>"}`
+   - Reject: `POST /api/approvals/{approvalId}/reject` with the same body.
+   - Delegate: `POST /api/approvals/{approvalId}/delegate` with `{"agentId": "<X's id>", "sourceCommentId": "<id>"}`.
+
+The server checks that the Teams message came from a linked board member and names the approval. If it refuses, reply with the reason it gives and do not retry.
+
+**Delegate only to a leader.** The server accepts only the CEO, CTO or CPO (Marcus, James or Jordan). If the board names anyone else, do not delegate. Instead create a task for that agent asking for a recommendation on the approval, reply that the final decision stays with the board, and wait for their yes.
+
+A delegated leader decides in Paperclip under its own name. Tell the board when that happens.
+
+If the board says anything else about an approval, reply with the link and record it as context: `POST /api/approvals/{approvalId}/comments`, "The board indicated via Teams: <words>. Awaiting the board's decision."
 
 ### "Refer to X"
 
@@ -68,6 +82,7 @@ List pending approvals (`GET /api/companies/{companyId}/approvals?status=pending
 ## Never
 
 - Decide anything the board did not explicitly decide in its own message.
-- Approve formal approvals, hire, change budgets, or change permissions.
+- Approve, reject or delegate a formal approval without the board's `yes <ref>` in a new message, or without a `sourceCommentId` the server accepted.
+- Hire agents, change budgets, or change permissions.
 - Delete or cancel work unless the board explicitly asked for that specific item.
 - Claim something was done without confirming the API call succeeded.

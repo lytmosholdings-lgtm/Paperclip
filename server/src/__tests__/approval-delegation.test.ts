@@ -2,6 +2,7 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, approvals } from "@paperclipai/db";
+import { forbidden } from "../errors.js";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 
 const mockApprovalService = vi.hoisted(() => ({
@@ -19,8 +20,12 @@ const mockIssueApprovalService = vi.hoisted(() => ({
 }));
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
+const mockResolveTeamsBoardDecider = vi.hoisted(() => vi.fn());
 
 function registerModuleMocks() {
+  vi.doMock("../services/approval-chat-decider.js", () => ({
+    resolveTeamsBoardDecider: mockResolveTeamsBoardDecider,
+  }));
   vi.doMock("../services/authorization.js", async (importActual) => ({
     ...await importActual<typeof import("../services/authorization.js")>(),
     canActorReadApproval: async () => true,
@@ -111,6 +116,7 @@ describe("approval delegation", () => {
     mockIssueApprovalService.listIssuesForApproval.mockResolvedValue([]);
     mockHeartbeatService.wakeup.mockReset();
     mockLogActivity.mockReset();
+    mockResolveTeamsBoardDecider.mockReset();
   });
 
   describe("POST /approvals/:id/delegate", () => {
@@ -220,6 +226,87 @@ describe("approval delegation", () => {
       const app = await createApp(delegateAgent, [{ id: CTO_ID, role: "cto", companyId: "company-1" }]);
 
       const res = await request(app).post("/api/approvals/approval-1/approve").send({});
+
+      expect(res.status).toBe(403);
+    });
+  });
+  describe("Teams decisions relayed by the Comms Officer", () => {
+    const OFFICER_ID = "55555555-5555-4555-8555-555555555555";
+    const TEAMS_COMMENT_ID = "66666666-6666-4666-8666-666666666666";
+    const officerActor = { type: "agent", agentId: OFFICER_ID, companyId: "company-1", source: "api_key" };
+
+    it("approves as the linked board member who wrote the Teams message", async () => {
+      mockApprovalService.getById.mockResolvedValue({ ...pendingApproval });
+      mockResolveTeamsBoardDecider.mockResolvedValue({ decidedBy: "user-42", via: "teams" });
+      mockApprovalService.approve.mockResolvedValue({ approval: { ...pendingApproval, status: "approved" }, applied: true });
+      const app = await createApp(officerActor);
+
+      const res = await request(app)
+        .post("/api/approvals/approval-1/approve")
+        .send({ sourceCommentId: TEAMS_COMMENT_ID, decisionNote: "approved in Teams" });
+
+      expect(res.status).toBe(200);
+      expect(mockResolveTeamsBoardDecider).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ sourceCommentId: TEAMS_COMMENT_ID, actorAgentId: OFFICER_ID }),
+      );
+      expect(mockApprovalService.approve).toHaveBeenCalledWith("approval-1", "user-42", "approved in Teams");
+      expect(mockLogActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          actorType: "user",
+          actorId: "user-42",
+          details: expect.objectContaining({ via: "teams", sourceCommentId: TEAMS_COMMENT_ID }),
+        }),
+      );
+    });
+
+    it("refuses the officer's own key when no Teams comment is given", async () => {
+      mockApprovalService.getById.mockResolvedValue({ ...pendingApproval, delegatedToAgentId: null });
+      const app = await createApp(officerActor);
+
+      const res = await request(app).post("/api/approvals/approval-1/approve").send({});
+
+      expect(res.status).toBe(403);
+      expect(mockApprovalService.approve).not.toHaveBeenCalled();
+    });
+
+    it("refuses when the Teams comment does not check out", async () => {
+      mockApprovalService.getById.mockResolvedValue({ ...pendingApproval });
+      mockResolveTeamsBoardDecider.mockRejectedValue(
+        forbidden("The comment was not written by a linked board member in Teams"),
+      );
+      const app = await createApp(officerActor);
+
+      const res = await request(app).post("/api/approvals/approval-1/approve").send({ sourceCommentId: TEAMS_COMMENT_ID });
+
+      expect(res.status).toBe(403);
+      expect(mockApprovalService.approve).not.toHaveBeenCalled();
+    });
+
+    it("delegates to a leader on a verified Teams board decision", async () => {
+      const agentRows = [{ id: CTO_ID, role: "cto", companyId: "company-1" }];
+      mockApprovalService.getById.mockResolvedValue({ ...pendingApproval });
+      mockResolveTeamsBoardDecider.mockResolvedValue({ decidedBy: "user-42", via: "teams" });
+      const app = await createApp(officerActor, agentRows);
+
+      const res = await request(app)
+        .post("/api/approvals/approval-1/delegate")
+        .send({ agentId: CTO_ID, sourceCommentId: TEAMS_COMMENT_ID });
+
+      expect(res.status).toBe(200);
+      expect(res.body.delegatedToAgentId).toBe(CTO_ID);
+      expect(mockLogActivity).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: "approval.delegated", actorId: "user-42" }),
+      );
+    });
+
+    it("refuses to delegate from the officer's key alone", async () => {
+      mockApprovalService.getById.mockResolvedValue({ ...pendingApproval });
+      const app = await createApp(officerActor, [{ id: CTO_ID, role: "cto", companyId: "company-1" }]);
+
+      const res = await request(app).post("/api/approvals/approval-1/delegate").send({ agentId: CTO_ID });
 
       expect(res.status).toBe(403);
     });
