@@ -17,6 +17,12 @@ export const resolveApprovalSchema = z.object({
 
 export type ResolveApproval = z.infer<typeof resolveApprovalSchema>;
 
+export const delegateApprovalSchema = z.object({
+  agentId: z.string().guid(),
+});
+
+export type DelegateApproval = z.infer<typeof delegateApprovalSchema>;
+
 export const requestApprovalRevisionSchema = z.object({
   decisionNote: multilineTextSchema.optional().nullable(),
 });

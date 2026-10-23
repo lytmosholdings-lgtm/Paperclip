@@ -2108,6 +2108,8 @@ export {
   applyOnboardingSeedSchema,
   type ApplyOnboardingSeed,
   createApprovalSchema,
+  delegateApprovalSchema,
+  type DelegateApproval,
   upsertBudgetPolicySchema,
   resolveBudgetIncidentSchema,
   resolveApprovalSchema,

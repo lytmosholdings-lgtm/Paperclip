@@ -645,11 +645,13 @@ export {
 
 export {
   createApprovalSchema,
+  delegateApprovalSchema,
   resolveApprovalSchema,
   requestApprovalRevisionSchema,
   resubmitApprovalSchema,
   addApprovalCommentSchema,
   type CreateApproval,
+  type DelegateApproval,
   type ResolveApproval,
   type RequestApprovalRevision,
   type ResubmitApproval,

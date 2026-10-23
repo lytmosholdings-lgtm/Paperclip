@@ -272,6 +272,7 @@ function createApproval(overrides: Partial<Approval> = {}): Approval {
   return {
     id: "approval-1",
     companyId: "company-1",
+    delegatedToAgentId: null,
     type: "hire_agent",
     requestedByAgentId: null,
     requestedByUserId: "local-board",

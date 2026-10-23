@@ -1086,6 +1086,7 @@ export const storybookApprovals: Approval[] = [
   {
     id: "approval-hire-designer",
     companyId: "company-storybook",
+    delegatedToAgentId: null,
     type: "hire_agent",
     requestedByAgentId: "agent-cto",
     requestedByUserId: null,
@@ -1108,6 +1109,7 @@ export const storybookApprovals: Approval[] = [
   {
     id: "approval-budget",
     companyId: "company-storybook",
+    delegatedToAgentId: null,
     type: "budget_override_required",
     requestedByAgentId: "agent-codex",
     requestedByUserId: null,
@@ -1132,6 +1134,7 @@ export const storybookApprovals: Approval[] = [
   {
     id: "approval-board",
     companyId: "company-storybook",
+    delegatedToAgentId: null,
     type: "request_board_approval",
     requestedByAgentId: "agent-cto",
     requestedByUserId: null,

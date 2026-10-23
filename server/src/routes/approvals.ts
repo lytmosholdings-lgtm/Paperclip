@@ -1,9 +1,10 @@
 import { Router, type Request } from "express";
 import { eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, approvals, heartbeatRuns, type Db } from "@paperclipai/db";
 import {
   addApprovalCommentSchema,
   createApprovalSchema,
+  delegateApprovalSchema,
   requestApprovalRevisionSchema,
   resolveApprovalSchema,
   resubmitApprovalSchema,
@@ -19,6 +20,7 @@ import {
   secretService,
 } from "../services/index.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { forbidden } from "../errors.js";
 import { redactEventPayload } from "../redaction.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
@@ -40,6 +42,9 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
     context.allowDocumentUpdates === false &&
     context.resumeRequiresNormalModel === true;
 }
+
+// Agents a board member may delegate an approval to. Only these leaders can decide it.
+const DELEGATE_ROLES = ["ceo", "cto", "pm"] as const;
 
 export function approvalRoutes(
   db: Db,
@@ -160,6 +165,26 @@ export function approvalRoutes(
         });
       }
     }
+  }
+
+  // Only the board, or the agent an approval was delegated to, may decide it.
+  // The delegated agent must be a company leader: CEO, CTO or CPO.
+  async function resolveApprovalDecider(req: Request, approval: { companyId: string; delegatedToAgentId: string | null }) {
+    if (req.actor.type === "board") {
+      return { decidedBy: req.actor.userId ?? "board", actorType: "user" as const };
+    }
+    const agentId = req.actor.type === "agent" ? req.actor.agentId : null;
+    if (!agentId || !approval.delegatedToAgentId || agentId !== approval.delegatedToAgentId) {
+      throw forbidden("Only the board or the agent this approval was delegated to can decide it");
+    }
+    const [agent] = await db
+      .select({ role: agents.role, companyId: agents.companyId })
+      .from(agents)
+      .where(eq(agents.id, agentId));
+    if (!agent || agent.companyId !== approval.companyId || !(DELEGATE_ROLES as readonly string[]).includes(agent.role)) {
+      throw forbidden("Only the CEO, CTO or CPO can decide a delegated approval");
+    }
+    return { decidedBy: `agent:${agentId}`, actorType: "agent" as const };
   }
 
   async function requireApprovalAccess(req: Request, id: string) {
@@ -293,14 +318,59 @@ export function approvalRoutes(
     res.json(issues);
   });
 
-  router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
+  router.post("/approvals/:id/delegate", validate(delegateApprovalSchema), async (req, res) => {
     assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
+    const existing = await requireApprovalAccess(req, id);
+    if (!existing) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
-    const decidedByUserId = req.actor.userId ?? "board";
+    if (existing.status !== "pending") {
+      res.status(409).json({ error: "Only pending approvals can be delegated" });
+      return;
+    }
+    const agentId = req.body.agentId as string;
+    const [agent] = await db
+      .select({ id: agents.id, role: agents.role, companyId: agents.companyId })
+      .from(agents)
+      .where(eq(agents.id, agentId));
+    if (!agent || agent.companyId !== existing.companyId) {
+      res.status(422).json({ error: "Delegate must be an agent in this company" });
+      return;
+    }
+    if (!(DELEGATE_ROLES as readonly string[]).includes(agent.role)) {
+      res.status(422).json({ error: "Only the CEO, CTO or CPO can be delegated an approval; ask them for a recommendation instead" });
+      return;
+    }
+    const approval = await db
+      .update(approvals)
+      .set({ delegatedToAgentId: agent.id, updatedAt: new Date() })
+      .where(eq(approvals.id, id))
+      .returning()
+      .then((rows) => rows[0]);
+
+    await logActivity(db, {
+      companyId: existing.companyId,
+      actorType: "user",
+      actorId: req.actor.userId ?? "board",
+      action: "approval.delegated",
+      entityType: "approval",
+      entityId: id,
+      details: { delegatedToAgentId: agent.id },
+    });
+
+    res.json(approval);
+  });
+
+  router.post("/approvals/:id/approve", validate(resolveApprovalSchema), async (req, res) => {
+    const id = req.params.id as string;
+    const existing = await requireApprovalAccess(req, id);
+    if (!existing) {
+      res.status(404).json({ error: "Approval not found" });
+      return;
+    }
+    const { decidedBy: decidedByUserId, actorType: decidedByType } = await resolveApprovalDecider(req, existing);
     const { approval, applied } = await svc.approve(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
@@ -314,8 +384,8 @@ export function approvalRoutes(
 
       await logActivity(db, {
         companyId: approval.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
+        actorType: decidedByType,
+        actorId: decidedByUserId,
         action: "approval.approved",
         entityType: "approval",
         entityId: approval.id,
@@ -410,13 +480,13 @@ export function approvalRoutes(
   });
 
   router.post("/approvals/:id/reject", validate(resolveApprovalSchema), async (req, res) => {
-    assertBoard(req);
     const id = req.params.id as string;
-    if (!(await requireApprovalAccess(req, id))) {
+    const existing = await requireApprovalAccess(req, id);
+    if (!existing) {
       res.status(404).json({ error: "Approval not found" });
       return;
     }
-    const decidedByUserId = req.actor.userId ?? "board";
+    const { decidedBy: decidedByUserId, actorType: decidedByType } = await resolveApprovalDecider(req, existing);
     const { approval, applied } = await svc.reject(id, decidedByUserId, req.body.decisionNote);
 
     if (applied) {
@@ -424,8 +494,8 @@ export function approvalRoutes(
       const lostReviewIssueIds = await lostReviewPathIssueIds(approval.companyId, linkedIssues);
       await logActivity(db, {
         companyId: approval.companyId,
-        actorType: "user",
-        actorId: req.actor.userId ?? "board",
+        actorType: decidedByType,
+        actorId: decidedByUserId,
         action: "approval.rejected",
         entityType: "approval",
         entityId: approval.id,

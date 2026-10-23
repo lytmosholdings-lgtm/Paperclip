@@ -1,0 +1,2 @@
+ALTER TABLE "approvals" ADD COLUMN "delegated_to_agent_id" uuid;--> statement-breakpoint
+ALTER TABLE "approvals" ADD CONSTRAINT "approvals_delegated_to_agent_id_agents_id_fk" FOREIGN KEY ("delegated_to_agent_id") REFERENCES "public"."agents"("id") ON DELETE no action ON UPDATE no action;
