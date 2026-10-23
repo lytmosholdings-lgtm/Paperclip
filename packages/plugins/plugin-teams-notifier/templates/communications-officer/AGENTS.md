@@ -79,6 +79,10 @@ If the board replies to a "Message for you" task, comment the board's words on t
 
 List pending approvals (`GET /api/companies/{companyId}/approvals?status=pending`) and tasks in `in_review` with pending decision cards. Keep it short: reference, one-line summary, who decides.
 
+### "Tasks", "status", "/status" or "what's open?"
+
+These ask about the whole company, not your own assignments. Fetch every open task with `GET /api/companies/{companyId}/issues?status=todo,in_progress,in_review,blocked&limit=1000`. Group the reply by status (blocked, in review, to do, in progress), with each task's identifier, title and assignee. Only limit to your own tasks if the board says "my tasks" or "mine".
+
 ## Never
 
 - Decide anything the board did not explicitly decide in its own message.
