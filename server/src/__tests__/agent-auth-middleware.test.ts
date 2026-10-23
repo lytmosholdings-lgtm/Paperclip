@@ -110,6 +110,9 @@ function createApp(db: any, deploymentMode: "authenticated" | "local_trusted" = 
   app.post("/api/routine-triggers/public/:publicId/fire", (req, res) => {
     res.json({ reachedWebhook: true, actorType: req.actor.type });
   });
+  app.post("/api/chat-webhooks/:publicId/:provider", (req, res) => {
+    res.json({ reachedChatWebhook: true, actorType: req.actor.type });
+  });
   app.post("/mcp/gateways/:gatewayPublicId", (req, res) => {
     res.json({ reachedGatewayProtocol: true, actorType: req.actor.type });
   });
@@ -250,6 +253,25 @@ describe("agent auth middleware", () => {
       expect(res.body).toEqual({ reachedWebhook: true, actorType: "none" });
     },
   );
+
+  it("lets a chat provider webhook reach its handler with the provider's bearer token", async () => {
+    const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
+    const res = await request(createApp(db, "local_trusted"))
+      .post("/api/chat-webhooks/pub-123/microsoft-teams")
+      .set("Authorization", "Bearer eyJhbGciOiJSUzI1NiJ9.e30.invalid")
+      .send({ type: "message" });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ reachedChatWebhook: true, actorType: "none" });
+  });
+
+  it.each([
+    "/api/chat-webhooks/pub-123/microsoft-teams/extra",
+    "/comments",
+  ])("does not bypass actor authentication for %s", async (path) => {
+    const { db } = createDbState({ agent: { id: randomUUID(), companyId: randomUUID() } });
+    const res = await request(createApp(db)).post(path).set("Authorization", "Bearer not-a-token");
+    expect(res.status).toBe(401);
+  });
 
   it.each([
     `/api/routine-triggers/public/${"a".repeat(24)}/rotate-secret`,

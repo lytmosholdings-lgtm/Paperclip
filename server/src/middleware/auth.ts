@@ -236,6 +236,11 @@ interface ActorMiddlewareOptions {
 
 const publicRoutineWebhookPath = /^\/api\/routine-triggers\/public\/[a-f0-9]{24}\/fire\/?$/i;
 
+// Chat provider webhooks (Teams, Slack, ...) carry the provider's own bearer or signature.
+// The Chat SDK verifies it against the exact request bytes, so the agent-token check must not
+// reject it first. The route itself rate-limits and resolves the endpoint by public ID.
+const publicChatWebhookPath = /^\/api\/chat-webhooks\/[^/]+\/[^/]+\/?$/;
+
 const publicMcpGatewayProtocolPath = /^\/mcp\/gateways\/gw_[a-f0-9]{32}\/?$/i;
 
 export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHandler {
@@ -255,7 +260,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
 
     // Routine ingress authenticates its own bearer/signature. Never interpret
     // webhook credentials as agent keys or attach an ambient browser session.
-    if (req.method === "POST" && publicRoutineWebhookPath.test(req.path)) {
+    if (req.method === "POST" && (publicRoutineWebhookPath.test(req.path) || publicChatWebhookPath.test(req.path))) {
       req.actor = { type: "none", source: "none" };
       next();
       return;
