@@ -9,6 +9,7 @@ import type { Db } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import {
   chainBelongsToAgentRun,
+  classifyLinuxUnownedSocket,
   createLocalAgentProcessBoundary,
   defaultLocalProcessInspector,
   type LocalProcessInspector,
@@ -411,5 +412,51 @@ describe("connections owned by processes the server cannot inspect", () => {
   it("refuses board access when the connection's owner cannot be found", async () => {
     const boundary = boundaryFor(null, {});
     expect(await boundary.classify({ ...socket })).toBe("agent_run");
+  });
+
+  it("keeps board access for external host or different-UID relay connections", async () => {
+    const inspector: LocalProcessInspector = {
+      async findPeerPids(sockets) {
+        return sockets.map(() => "external");
+      },
+      async ancestries() {
+        return new Map();
+      },
+      async ancestorPids(pid) {
+        return [pid];
+      },
+    };
+    const boundary = createLocalAgentProcessBoundary({ inspector, serverEnvironment: {} });
+    expect(await boundary.classify({ ...socket })).toBe("operator");
+    expect(await boundary.grantsImplicitBoard({ ...socket })).toBe(true);
+  });
+});
+
+describe("Linux WSL2 and external relay classification", () => {
+  const endpoint = {
+    remoteAddress: "127.0.0.1",
+    remotePort: 54321,
+    localAddress: "127.0.0.1",
+    localPort: 3100,
+  };
+
+  it("treats a socket owned by another UID as external when the server runs non-root", () => {
+    expect(classifyLinuxUnownedSocket([], endpoint, { inode: "222", uid: 0 }, 1000)).toBe("external");
+    expect(classifyLinuxUnownedSocket([], endpoint, { inode: "222", uid: 1000 }, 1000)).toBeNull();
+    expect(classifyLinuxUnownedSocket([], endpoint, { inode: "222", uid: 0 }, 0)).toBeNull();
+  });
+
+  it("treats a missing client socket as external only while the server socket is ESTABLISHED", () => {
+    const establishedTable = [
+      "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+      "   0: 0100007F:0C1C 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 20 4 30 10 -1",
+    ].join("\n");
+    const closeWaitTable = [
+      "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+      "   0: 0100007F:0C1C 0100007F:D431 08 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 20 4 30 10 -1",
+    ].join("\n");
+    expect(classifyLinuxUnownedSocket([establishedTable], endpoint, null, 1000)).toBe("external");
+    expect(classifyLinuxUnownedSocket([closeWaitTable], endpoint, null, 1000)).toBeNull();
+    expect(classifyLinuxUnownedSocket([], endpoint, null, 1000)).toBeNull();
   });
 });

@@ -37,7 +37,7 @@ export interface LocalProcessInfo {
   environment: Map<string, string>;
 }
 
-export type LocalPeerOwner = number | null | "unsupported" | { candidates: number[] };
+export type LocalPeerOwner = number | null | "unsupported" | "external" | { candidates: number[] };
 
 export interface LocalProcessInspector {
   findPeerPids(sockets: readonly LocalPeerEndpoints[]): Promise<LocalPeerOwner[] | "unsupported">;
@@ -75,23 +75,34 @@ function decodeProcNetAddress(hex: string): string | null {
   return groups.join(":");
 }
 
-export function findSocketInProcNet(
+const TCP_ESTABLISHED_STATE = "01";
+
+function findSocketEntryInProcNet(
   table: string,
-  peer: { address: string; port: number },
-  server: { address: string; port: number },
-): { inode: string; uid: number } | null {
+  local: { address: string; port: number },
+  remote: { address: string; port: number },
+): { inode: string; uid: number; state: string } | null {
   for (const line of table.split("\n").slice(1)) {
     const fields = line.trim().split(/\s+/);
     if (fields.length < 10) continue;
     const [localHex, localPortHex] = fields[1]!.split(":");
     const [remoteHex, remotePortHex] = fields[2]!.split(":");
     if (!localHex || !localPortHex || !remoteHex || !remotePortHex) continue;
-    if (Number.parseInt(localPortHex, 16) !== peer.port || Number.parseInt(remotePortHex, 16) !== server.port) continue;
-    if (decodeProcNetAddress(localHex) !== peer.address || decodeProcNetAddress(remoteHex) !== server.address) continue;
+    if (Number.parseInt(localPortHex, 16) !== local.port || Number.parseInt(remotePortHex, 16) !== remote.port) continue;
+    if (decodeProcNetAddress(localHex) !== local.address || decodeProcNetAddress(remoteHex) !== remote.address) continue;
     const inode = fields[9];
-    if (inode && inode !== "0") return { inode, uid: Number(fields[7]) };
+    if (inode && inode !== "0") return { inode, uid: Number(fields[7]), state: fields[3] ?? "" };
   }
   return null;
+}
+
+export function findSocketInProcNet(
+  table: string,
+  peer: { address: string; port: number },
+  server: { address: string; port: number },
+): { inode: string; uid: number } | null {
+  const entry = findSocketEntryInProcNet(table, peer, server);
+  return entry ? { inode: entry.inode, uid: entry.uid } : null;
 }
 
 export function findPeerPidInDarwinNetstat(
@@ -181,12 +192,40 @@ async function linuxProcessInfo(pid: number): Promise<LocalProcessInfo | null> {
   };
 }
 
+function isDifferentUidFromNonRootServer(socketUid: number, serverUid: number | undefined): boolean {
+  return serverUid !== undefined && serverUid !== 0 && socketUid !== serverUid;
+}
+
+function findServerSideSocketInTables(tables: readonly string[], socket: LocalPeerEndpoints) {
+  const { peer, server } = endpoints(socket);
+  for (const table of tables) {
+    const found = findSocketEntryInProcNet(table, server, peer);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function classifyLinuxUnownedSocket(
+  tables: readonly string[],
+  socket: LocalPeerEndpoints,
+  clientEntry: { inode: string; uid: number } | null,
+  serverUid: number | undefined = process.getuid?.(),
+): "external" | null {
+  if (clientEntry) {
+    return isDifferentUidFromNonRootServer(clientEntry.uid, serverUid) ? "external" : null;
+  }
+  const serverEntry = findServerSideSocketInTables(tables, socket);
+  return serverEntry?.state === TCP_ESTABLISHED_STATE ? "external" : null;
+}
+
 const linuxInspector: LocalProcessInspector = {
   async findPeerPids(sockets) {
     const tables = await readProcNetTables();
     if (!tables) return "unsupported";
+    const serverUid = process.getuid?.();
     const found = sockets.map((socket) => findSocketInTables(tables, socket));
-    const wanted = new Set(found.flatMap((entry) => entry ? [`socket:[${entry.inode}]`] : []));
+    const wanted = new Set(found.flatMap((entry) =>
+      entry && !isDifferentUidFromNonRootServer(entry.uid, serverUid) ? [`socket:[${entry.inode}]`] : []));
     const owners = new Map<string, number>();
     const hidden: number[] = [];
     if (wanted.size) {
@@ -204,14 +243,16 @@ const linuxInspector: LocalProcessInspector = {
         }
       }
     }
-    const unowned = found.some((entry) => entry && !owners.has(`socket:[${entry.inode}]`));
+    const unowned = found.some((entry) =>
+      entry && !isDifferentUidFromNonRootServer(entry.uid, serverUid) && !owners.has(`socket:[${entry.inode}]`));
     const after = unowned && hidden.length ? await readProcNetTables() : null;
     return found.map((entry, index): LocalPeerOwner => {
-      if (!entry) return null;
+      if (!entry) return classifyLinuxUnownedSocket(tables, sockets[index]!, null, serverUid);
+      if (isDifferentUidFromNonRootServer(entry.uid, serverUid)) return "external";
       const owner = owners.get(`socket:[${entry.inode}]`);
       if (owner !== undefined) return owner;
       const current = after ? findSocketInTables(after, sockets[index]!) : null;
-      if (!current || current.inode !== entry.inode || entry.uid !== process.getuid?.()) return null;
+      if (!current || current.inode !== entry.inode || entry.uid !== serverUid) return null;
       return { candidates: hidden };
     });
   },
@@ -385,6 +426,7 @@ export function createLocalAgentProcessBoundary(options: LocalAgentProcessBounda
     };
     return owners.map((owner): LocalPeerClassification => {
       if (owner === "unsupported") return "unsupported";
+      if (owner === "external") return "operator";
       if (owner === null) return "agent_run";
       if (typeof owner === "number") return operatorPid(owner, 0) ? "operator" : "agent_run";
       return owner.candidates.length && owner.candidates.every((pid) => operatorPid(pid, 2)) ? "operator" : "agent_run";
