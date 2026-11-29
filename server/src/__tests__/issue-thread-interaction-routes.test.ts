@@ -77,6 +77,12 @@ const mockAccessDecide = vi.hoisted(() => vi.fn(async (input: { action?: string 
   reason: "allow_explicit_grant",
   explanation: "Allowed by test grant.",
 })));
+const mockAgentServiceGetById = vi.hoisted(() => vi.fn(async (id: string) => ({
+  id,
+  companyId: "company-1",
+  role: "engineer",
+  permissions: null,
+})));
 
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 const mockReviewTransition = vi.hoisted(() => ({
@@ -173,7 +179,7 @@ function registerModuleMocks() {
       hasPermission: vi.fn(async () => true),
     }),
     agentService: () => ({
-      getById: vi.fn(async () => ({ id: CREATED_AGENT_ID, companyId: "company-1", permissions: null })),
+      getById: mockAgentServiceGetById,
       resolveByReference: vi.fn(async (_companyId: string, raw: string) => ({
         ambiguous: false,
         agent: { id: raw },
@@ -347,6 +353,12 @@ describe("issue thread interaction routes", () => {
       action: input.action,
       reason: "allow_explicit_grant",
       explanation: "Allowed by test grant.",
+    }));
+    mockAgentServiceGetById.mockImplementation(async (id: string) => ({
+      id,
+      companyId: "company-1",
+      role: "engineer",
+      permissions: null,
     }));
     mockIssueService.getById.mockResolvedValue(createIssue());
     mockIssueService.listReviewAttention.mockResolvedValue(new Map());
@@ -1110,6 +1122,45 @@ describe("issue thread interaction routes", () => {
       .post("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/interactions/interaction-withdraw/withdraw")
       .send({});
     expect(res.status).toBe(403);
+    expect(mockInteractionService.withdrawInteraction).not.toHaveBeenCalled();
+  });
+
+  it("allows the company CEO to withdraw another agent's pending interaction", async () => {
+    mockAgentServiceGetById.mockResolvedValueOnce({
+      id: UNRELATED_AGENT_ID,
+      companyId: "company-1",
+      role: "ceo",
+      permissions: null,
+    });
+    const app = await createApp({ type: "agent", agentId: UNRELATED_AGENT_ID, companyId: "company-1", runId: RUN_3 });
+    const res = await request(app)
+      .post(`/api/issues/${ISSUE_ID}/interactions/interaction-withdraw/withdraw`)
+      .send({ reason: "Misrouted" });
+
+    expect(res.status).toBe(200);
+    expect(mockInteractionService.withdrawInteraction).toHaveBeenCalledWith(
+      expect.objectContaining({ id: ISSUE_ID, companyId: "company-1" }),
+      "interaction-withdraw",
+      { reason: "Misrouted" },
+      expect.objectContaining({ agentId: UNRELATED_AGENT_ID, runId: RUN_3 }),
+      expect.objectContaining({ afterResolveInTransaction: expect.any(Function) }),
+    );
+  });
+
+  it("does not give a CEO withdrawal authority across companies", async () => {
+    mockIssueService.getById.mockResolvedValueOnce(createIssue({ companyId: "company-2" }));
+    mockAgentServiceGetById.mockResolvedValueOnce({
+      id: UNRELATED_AGENT_ID,
+      companyId: "company-1",
+      role: "ceo",
+      permissions: null,
+    });
+    const app = await createApp({ type: "agent", agentId: UNRELATED_AGENT_ID, companyId: "company-1", runId: RUN_CROSS_COMPANY });
+    const res = await request(app)
+      .post(`/api/issues/${ISSUE_ID}/interactions/interaction-withdraw/withdraw`)
+      .send({});
+
+    expect(res.status).toBe(404);
     expect(mockInteractionService.withdrawInteraction).not.toHaveBeenCalled();
   });
 

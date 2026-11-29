@@ -17,6 +17,7 @@ import {
   instanceUserRoles,
   issueComments,
   issueAccessGrants,
+  issueThreadInteractions,
   issues,
   principalPermissionGrants,
   projectAccessMembers,
@@ -604,7 +605,24 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
     where p.id = n.project_id and p.company_id = n.company_id and p.visibility = 'private'
       and m.subject_type = ${principal.type} and m.subject_id = ${principal.id}
   )` : sql`false`;
-  return sql<boolean>`exists (
+  const pendingHumanDecision = actor.type === "agent" && actor.agentId && !actor.keyScope
+    ? sql<boolean>`exists (
+        select 1 from ${agents} decision_ceo
+        where decision_ceo.id = ${actor.agentId}
+          and decision_ceo.company_id = ${issues.companyId}
+          and decision_ceo.role = 'ceo'
+          and decision_ceo.status <> 'terminated'
+          and exists (
+            select 1 from ${issueThreadInteractions} decision_card
+            where decision_card.company_id = ${issues.companyId}
+              and decision_card.issue_id = ${issues.id}
+              and decision_card.status = 'pending'
+              and decision_card.effective_resolver_policy in ('human_only', 'board_only')
+              and decision_card.addressee_user_id is null
+          )
+      )`
+    : sql`false`;
+  return sql<boolean>`(${pendingHumanDecision} or exists (
     with recursive privacy_ancestors as (
       select p.id, p.company_id, p.privacy_parent_issue_id, p.visibility, p.project_id,
         p.responsible_user_id, p.created_by_user_id, p.assignee_user_id, p.assignee_agent_id
@@ -623,7 +641,7 @@ function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean>
           and private_project.company_id = restricted.company_id
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
-  )`;
+  ))`;
 }
 
 function issuePrivacyCondition(actor: AuthorizationActor): SQL<boolean> {

@@ -6278,10 +6278,14 @@ export function issueRoutes(
 
     const isCreator = interaction.createdByAgentId === actorAgentId;
     const isAssignee = issue.assigneeAgentId === actorAgentId;
-    if (!isCreator && !isAssignee) {
+    const actorAgent = !isCreator && !isAssignee
+      ? await agentsSvc.getById(actorAgentId)
+      : null;
+    const isCompanyCeo = actorAgent?.companyId === issue.companyId && actorAgent.role === "ceo";
+    if (!isCreator && !isAssignee && !isCompanyCeo) {
       res.status(403).json({
         error:
-          "Only the interaction creator, current issue assignee, or a board user may withdraw it",
+          "Only the interaction creator, current issue assignee, company CEO, or a board user may withdraw it",
       });
       return false;
     }

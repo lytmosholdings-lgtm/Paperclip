@@ -7,7 +7,7 @@ import request from "supertest";
 import WebSocket from "ws";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { workspaceOperations, agents, approvals, assets, chatEndpoints, chatExternalPrincipals, chatConversations, chatIdentityLinks, chatDeliveries, toolApplications, toolConnections, executionWorkspaces, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueAccessGrants, issues, projectAccessMembers, projects, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { workspaceOperations, agents, approvals, assets, chatEndpoints, chatExternalPrincipals, chatConversations, chatIdentityLinks, chatDeliveries, toolApplications, toolConnections, executionWorkspaces, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueAccessGrants, issueThreadInteractions, issues, projectAccessMembers, projects, startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
 import { authorizationService, canPublishIssueToChatAudience, canActorReadIssuePrivacy, issueReadSqlCondition, canActorReadProjectPrivacy, projectReadSqlCondition, canActorReadApproval, approvalReadSqlCondition, canActorReadExecutionWorkspace, type AuthorizationActor } from "../services/authorization.js";
 
 import { canActorReadWorkspaceOperation } from "../services/heartbeat-run-privacy.js";
@@ -98,6 +98,51 @@ describe("private task production review", () => {
     const resource = { type: "issue" as const, companyId: f.company.id, issueId: id };
     expect((await authz.decide({ actor: f.actor(f.outsider), action: "issue:read", resource })).allowed).toBe(false);
     expect((await authz.decide({ actor: { type: "agent", agentId: f.agent.id, companyId: f.company.id, source: "agent_jwt", onBehalfOfUserId: f.outsider }, action: "issue:read", resource })).allowed).toBe(false);
+  });
+
+  it("lets only the company CEO see a private task while it has a board-facing human decision", async () => {
+    const f = await fixture();
+    const [ceo, peer, foreignCeo] = await db.insert(agents).values([
+      { companyId: f.company.id, name: "CEO", role: "ceo" },
+      { companyId: f.company.id, name: "Peer", role: "engineer" },
+      { companyId: (await db.insert(companies).values({ name: randomUUID(), issuePrefix: `F${randomUUID().slice(0, 5)}` }).returning())[0]!.id, name: "Foreign CEO", role: "ceo" },
+    ]).returning();
+    const issueId = randomUUID();
+    const [issue] = await db.insert(issues).values({
+      id: issueId,
+      companyId: f.company.id,
+      title: "Private decision",
+      visibility: "private",
+      privacyRootIssueId: issueId,
+      responsibleUserId: f.owner,
+    }).returning();
+    const [interaction] = await db.insert(issueThreadInteractions).values({
+      companyId: f.company.id,
+      issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      effectiveResolverPolicy: "human_only",
+      payload: { version: 1, prompt: "Choose" },
+    }).returning();
+    const actor = (agentId: string, companyId = f.company.id): AuthorizationActor => ({
+      type: "agent",
+      agentId,
+      companyId,
+      source: "agent_jwt",
+    });
+
+    expect(await canActorReadIssuePrivacy(db, actor(ceo!.id), issue!)).toBe(true);
+    expect(await canActorReadIssuePrivacy(db, actor(peer!.id), issue!)).toBe(false);
+    expect(await canActorReadIssuePrivacy(db, actor(foreignCeo!.id, foreignCeo!.companyId), issue!)).toBe(false);
+    expect(await db.select({ id: issues.id }).from(issues).where(and(
+      eq(issues.id, issueId),
+      await issueReadSqlCondition(db, actor(ceo!.id)),
+    ))).toEqual([{ id: issueId }]);
+
+    await db.update(issueThreadInteractions).set({ addresseeUserId: f.outsider }).where(eq(issueThreadInteractions.id, interaction!.id));
+    expect(await canActorReadIssuePrivacy(db, actor(ceo!.id), issue!)).toBe(false);
+    await db.update(issueThreadInteractions).set({ addresseeUserId: null, status: "accepted" }).where(eq(issueThreadInteractions.id, interaction!.id));
+    expect(await canActorReadIssuePrivacy(db, actor(ceo!.id), issue!)).toBe(false);
   });
 
   it("list SQL and direct checks agree after a project becomes open", async () => {
